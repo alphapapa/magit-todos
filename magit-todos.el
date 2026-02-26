@@ -919,7 +919,7 @@ sections."
           ;; Don't forget to return the section!
           section)
       ;; Insert individual to-do items
-      (magit-todos--insert-group :depth (1+ depth) :type type :items items :heading heading))))
+      (magit-todos--insert-group :depth depth :type type :items items :heading heading))))
 
 (cl-defun magit-todos--insert-group (&key depth heading type items)
   "Insert ITEMS into Magit section and return the section.
@@ -956,7 +956,12 @@ sections."
                                                            item))
                                           (truncate-string-to-width it width))))
                         (magit-insert-section (todos-item item)
-                          (insert string "\n")))))))
+                          (insert string "\n"))))
+                    (when (= 0 depth)
+                      ;; Insert a blank line only in the body of the top-level
+                      ;; section, so it will appear only when the section is
+                      ;; expanded, matching other sections.
+                      (insert "\n")))))
     (magit-todos--set-visibility :depth depth :num-items (length items) :section section)
     ;; Don't forget to return the section!
     section))
