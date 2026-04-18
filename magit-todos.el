@@ -5,7 +5,7 @@
 ;; Author: Adam Porter <adam@alphapapa.net>
 ;; URL: http://github.com/alphapapa/magit-todos
 ;; Version: 1.9-pre
-;; Package-Requires: ((emacs "26.1") (async "1.9.2") (dash "2.13.0") (f "0.17.2") (hl-todo "1.9.0") (magit "2.13.0") (pcre2el "1.8") (s "1.12.0") (transient "0.2.0"))
+;; Package-Requires: ((emacs "26.1") (async "1.9.2") (f "0.17.2") (llama "20250120") (hl-todo "1.9.0") (magit "2.13.0") (pcre2el "1.8") (transient "0.2.0"))
 ;; Keywords: magit, vc
 
 ;;; Commentary:
@@ -33,12 +33,11 @@
 ;; Install these required packages:
 
 ;; async
-;; dash
 ;; f
+;; llama
 ;; hl-todo
 ;; magit
 ;; pcre2el
-;; s
 
 ;; Then put this file in your load-path, and put this in your init file:
 
@@ -68,13 +67,12 @@
 (require 'seq)
 
 (require 'async)
-(require 'dash)
 (require 'f)
+(require 'llama)
 (require 'hl-todo)
 (require 'magit)
 (require 'transient)
 (require 'pcre2el)
-(require 's)
 
 ;;;; Structs
 
@@ -112,10 +110,13 @@ This should be set automatically by customizing
 This should be set automatically by customizing
 `magit-todos-keywords'.")
 
-(defvar-local magit-todos-active-scan nil
+(defvar-local magit-todos-active-scan-process nil
   "The current scan's process.
 Used to avoid running multiple simultaneous scans for a
 `magit-status' buffer.")
+
+(defvar-local magit-todos-branched-todos-git-diff-process nil
+  "The current branched todo's scan process.")
 
 (defvar magit-todos-section-map
   (let ((map (make-sparse-keymap)))
@@ -549,13 +550,13 @@ or `bottom', which are handled specially."
     (save-excursion
       (goto-char (point-min))
       (pcase condition
-        ('top (when-let ((section (or (find-section 'tags)
+        ('top (when-let* ((section (or (find-section 'tags)
                                       (find-section 'tag)
                                       (find-section 'branch))))
                 ;; Add 1 to leave blank line after top sections.
                 (1+ (oref section end))))
-        ('bottom (oref (-last-item (oref magit-root-section children)) end))
-        (_ (when-let ((section (find-section condition)))
+        ('bottom (oref (car (last (oref magit-root-section children))) end))
+        (_ (when-let* ((section (find-section condition)))
              (oref section end)))))))
 
 (defun magit-todos--coalesce-groups (groups)
@@ -563,24 +564,30 @@ or `bottom', which are handled specially."
 GROUPS should be an alist.  Assumes that each group contains
 unique items.  Intended for post-processing the result of
 `-group-by'."
-  (cl-loop with keys = (-uniq (-map #'car groups))
+  (cl-loop with keys = (seq-uniq (seq-map #'car groups))
            for key in keys
-           for matching-groups = (--select (equal key (car it)) groups)
-           collect (cons key (apply #'append (-map #'cdr matching-groups)))))
+           for matching-groups = (seq-filter (##equal key (car %)) groups)
+           collect (cons key (apply #'append (seq-map #'cdr matching-groups)))))
 
 (defun magit-todos--add-to-status-buffer-kill-hook ()
   "Add `magit-todos--kill-active-scan' to `kill-buffer-hook' locally."
   (add-hook 'kill-buffer-hook #'magit-todos--kill-active-scan 'append 'local))
 
+
+(defun magit-todo--kill-buffer-and-process (process)
+  "Kill PROCESS and it's buffer when alive."
+  (when (and process
+               (process-live-p process))
+      (kill-process process)
+      (when-let* ((buffer (process-buffer process))
+                  (alive (buffer-live-p buffer)))
+        (kill-buffer buffer))))
+
 (defun magit-todos--kill-active-scan ()
-  "Kill `magit-todos-active-scan'.
+  "Kill any active scan process.
 To be called in status buffers' `kill-buffer-hook'."
-  (when (and magit-todos-active-scan
-             (process-live-p magit-todos-active-scan))
-    (kill-process magit-todos-active-scan)
-    (when-let* ((buffer (process-buffer magit-todos-active-scan))
-                (alive (buffer-live-p buffer)))
-      (kill-buffer buffer))))
+  (magit-todo--kill-buffer-and-process magit-todos-active-scan-process)
+  (magit-todo--kill-buffer-and-process magit-todos-branched-todos-git-diff-process))
 
 (defun magit-todos--add-to-custom-type (symbol value)
   "Add VALUE to the end of SYMBOL's `custom-type' property."
@@ -612,8 +619,8 @@ buffer for RESULTS-REGEXP."
     (save-excursion
       (goto-char (point-min))
       (while (not (eobp))
-        (--when-let (magit-todos--line-item results-regexp)
-          (push it items))
+        (when-let* ((item (magit-todos--line-item results-regexp)))
+          (push item items))
         (forward-line 1)))
     (nreverse items)))
 
@@ -652,7 +659,7 @@ filenames to be excluded."
             items filename file-end hunk-end line-number)
         (while (next-diff)
           (while (setf filename (next-filename))
-            (unless (--some? (string-match it filename) glob-regexps)
+            (unless (seq-some (##string-match % filename) glob-regexps)
               (setf file-end (file-end))
               (while (setf line-number (next-hunk-line-number))
                 (setf hunk-end (hunk-end))
@@ -677,7 +684,7 @@ filenames to be excluded."
 See `magit-section-match'.  Also delete it from root section's children."
   (save-excursion
     (goto-char (point-min))
-    (when-let ((section (cl-loop until (magit-section-match condition)
+    (when-let* ((section (cl-loop until (magit-section-match condition)
                                  ;; Use `forward-line' instead of `magit-section-forward' because
                                  ;; sometimes it skips our section.
                                  do (forward-line 1)
@@ -721,14 +728,10 @@ This function should be called from inside a ‘magit-status’ buffer."
   (when (or magit-todos-update-remote
             magit-todos-updating
             (not (file-remote-p default-directory)))
-    (when magit-todos-active-scan
+    (when magit-todos-active-scan-process
       ;; Avoid running multiple scans for a single magit-status buffer.
-      (let ((buffer (process-buffer magit-todos-active-scan)))
-        (when (process-live-p magit-todos-active-scan)
-          (delete-process magit-todos-active-scan))
-        (when (buffer-live-p buffer)
-          (kill-buffer buffer)))
-      (setq magit-todos-active-scan nil))
+      (magit-todo--kill-buffer-and-process magit-todos-active-scan-process)
+      (setq magit-todos-active-scan-process nil))
     (pcase magit-todos-update
       ((or 't                           ; Automatic
            ;; Manual and updating now
@@ -744,7 +747,7 @@ This function should be called from inside a ‘magit-status’ buffer."
        ;; HACK: I don't like setting a special var here, because it seems like lexically binding a
        ;; special var should follow down the chain, but it isn't working, so we'll do this.
        (setq magit-todos-updating t)
-       (setq magit-todos-active-scan (funcall magit-todos-scanner
+       (setq magit-todos-active-scan-process (funcall magit-todos-scanner
                                               :callback #'magit-todos--insert-items
                                               :magit-status-buffer (current-buffer)
                                               :directory default-directory
@@ -766,13 +769,16 @@ rescan."
     (if (or (eq 'rescan type)
             (and (not (eq 'cached type))
                  (null magit-todos-branch-item-cache)))
-        ;; TODO: Refactor to just return items and then insert separately.
-        (magit-todos--scan-with-git-diff
-         :magit-status-buffer (current-buffer)
-         :directory default-directory
-         :depth magit-todos-depth
-         :heading (format "TODOs (branched from %s)"
-                          (or magit-todos-branch-list-merge-base-ref (magit-main-branch))))
+        (progn
+          (magit-todo--kill-buffer-and-process magit-todos-branched-todos-git-diff-process)
+          ;; TODO: Refactor to just return items and then insert separately.
+          (setq magit-todos-branched-todos-git-diff-process
+                (magit-todos--scan-with-git-diff
+                 :magit-status-buffer (current-buffer)
+                 :directory default-directory
+                 :depth magit-todos-depth
+                 :heading (format "TODOs (branched from %s)"
+                                  (or magit-todos-branch-list-merge-base-ref (magit-main-branch))))))
       ;; Just insert cached items, if any.
       (let ((magit-todos-section-heading
              (format "TODOs (branched from %s)"
@@ -867,7 +873,7 @@ sections."
   ;; NOTE: `magit-insert-section' seems to bind `magit-section-visibility-cache' to nil, so setting
   ;; visibility within calls to it probably won't work as intended.
   (declare (indent defun))
-  (let* ((indent (propertize (s-repeat (* 2 depth) " ") 'face nil 'font-lock-face nil))
+  (let* ((indent (propertize (string-pad "" (* 2 depth)) 'face nil 'font-lock-face nil))
          (heading (concat indent heading))
          (magit-insert-section--parent (if (= 0 depth)
                                            magit-root-section
@@ -875,13 +881,14 @@ sections."
     (if (and (consp group-fns)
              (> (length group-fns) 0))
         ;; Insert more groups
-        (let* ((groups (--> (-group-by (car group-fns) items)
-                            (cl-loop for group in-ref it
-                                     ;; HACK: Set ":" keys to nil so they'll be grouped together.
-                                     do (pcase (car group)
-                                          (":" (setf (car group) nil)))
-                                     finally return it)
-                            (magit-todos--coalesce-groups it)))
+        (let* ((groups (let* ((group-fn (car group-fns))
+                              (it (seq-group-by group-fn items))
+                              (it (cl-loop for group in-ref it
+                                  ;; HACK: Set ":" keys to nil so they'll be grouped together.
+                                  do (pcase (car group)
+                                       (":" (setf (car group) nil)))
+                                  finally return it)))
+                         (magit-todos--coalesce-groups it)))
                (section (magit-insert-section ((eval type))
                           (magit-insert-heading heading)
                           (cl-loop for (group-type . items) in groups
@@ -893,21 +900,21 @@ sections."
                                                       ;; shouldn't cause any problems, it just won't
                                                       ;; look as pretty.
                                                       ((or "" ":" 'nil) "[Other]")
-                                                      (_ (s-chop-suffix ":" group-type)))
+                                                      (_ (string-remove-suffix ":" group-type)))
                                    do (magit-todos--insert-groups
-                                        :depth (1+ depth) :group-fns (cdr group-fns)
-                                        :type (intern group-name) :items items
-                                        :heading (concat
-                                                  (if (and magit-todos-fontify-keyword-headers
-                                                           (member group-name magit-todos-keywords-list))
-                                                      (let ((face (magit-todos--keyword-face group-name)))
-                                                        (propertize group-name 'face face 'font-lock-face face))
-                                                    group-name)
-                                                  ;; Item count
-                                                  (if (= 1 (length group-fns))
-                                                      ":" ; Let Magit add the count.
-                                                    ;; Add count ourselves.
-                                                    (concat " " (format "(%s)" (length items)))))))
+                                       :depth (1+ depth) :group-fns (cdr group-fns)
+                                       :type (intern group-name) :items items
+                                       :heading (concat
+                                                 (if (and magit-todos-fontify-keyword-headers
+                                                          (member group-name magit-todos-keywords-list))
+                                                     (let ((face (magit-todos--keyword-face group-name)))
+                                                     (propertize group-name 'face face 'font-lock-face face))
+                                                   group-name)
+                                                 ;; Item count
+                                                 (if (= 1 (length group-fns))
+                                                     ":" ; Let Magit add the count.
+                                                   ;; Add count ourselves.
+                                                   (concat " " (format "(%s)" (length items)))))))
                           (when (= 0 depth)
                             ;; Insert a blank line only in the body of the top-level section, so it
                             ;; will appear only when the section is expanded, matching other sections.
@@ -934,7 +941,7 @@ sections."
   ;; NOTE: `magit-insert-section' seems to bind `magit-section-visibility-cache' to nil, so setting
   ;; visibility within calls to it probably won't work as intended.
   (declare (indent defun))
-  (let* ((indent (propertize (s-repeat (* 2 depth) " ") 'face nil 'font-lock-face nil))
+  (let* ((indent (propertize (string-pad nil (* 2 depth)) 'face nil 'font-lock-face nil))
          (magit-insert-section--parent (if (= 0 depth)
                                            magit-root-section
                                          magit-insert-section--parent))
@@ -945,15 +952,15 @@ sections."
                       (let* ((filename (propertize (magit-todos-item-filename item)
                                                    'face 'magit-filename
                                                    'font-lock-face 'magit-filename))
-                             (string (--> (concat indent
+                             (string (let  ((it (concat indent
                                                   (when magit-todos-show-filenames
                                                     (when magit-todos-filename-filter
                                                       (setf filename (funcall magit-todos-filename-filter filename)))
                                                     (concat filename " "))
-                                                  (funcall (if (s-suffix? ".org" filename)
+                                                  (funcall (if (string-prefix-p ".org" filename)
                                                                #'magit-todos--format-org
                                                              #'magit-todos--format-plain)
-                                                           item))
+                                                           item))))
                                           (truncate-string-to-width it width))))
                         (magit-insert-section (todos-item item)
                           (insert string "\n")))))))
@@ -1001,12 +1008,12 @@ advance to the next line."
                      (signal (car err) (cdr err)))))
       (make-magit-todos-item :filename (or filename
                                            (match-string 8))
-                             :line (--when-let (match-string 2)
-                                     (string-to-number it))
-                             :column (--when-let (match-string 3)
-                                       (string-to-number it))
-                             :position (--when-let (match-string 9)
-                                         (string-to-number it))
+                             :line (when-let* ((match (match-string 2)))
+                                     (string-to-number match))
+                             :column (when-let* ((match (match-string 3)))
+                                       (string-to-number match))
+                             :position (when-let* ((match (match-string 9)))
+                                         (string-to-number match))
                              :org-level (match-string 1)
                              :keyword (match-string 4)
                              :suffix (match-string 6)
@@ -1146,7 +1153,7 @@ if the process's buffer has already been deleted."
 (defun magit-todos--sort-by-keyword (a b)
   "Return non-nil if A's keyword is before B's in `magit-todos-keywords-list'."
   (cl-flet ((keyword-index (keyword)
-              (or (-elem-index keyword magit-todos-keywords-list) 0)))
+              (or (cl-position magit-todos-keywords-list keyword) 0)))
     (< (keyword-index (magit-todos-item-keyword a))
        (keyword-index (magit-todos-item-keyword b)))))
 
@@ -1259,7 +1266,7 @@ It also adds the scanner to the customization variable
   (declare (indent defun) (debug (stringp [&rest &or [":test" def-form]
                                                  [":command" def-form]
                                                  [":results-regexp" [&or stringp def-form]]])))
-  (let* ((name-without-spaces (s-replace " " "-" name))
+  (let* ((name-without-spaces (string-replace " " "-" name))
          (scan-fn-name (concat "magit-todos--scan-with-" name-without-spaces))
          (scan-fn-symbol (intern scan-fn-name))
          (extra-args-var (intern (format "magit-todos-%s-extra-args" name-without-spaces))))
@@ -1289,7 +1296,7 @@ When SYNC is non-nil, match items are returned."
          (let* ((process-connection-type 'pipe)
                 (directory ,directory-form)
                 (extra-args (when ,extra-args-var
-                              (--map (s-split (rx (1+ space)) it 'omit-nulls)
+                              (seq-map (##string-split (rx (1+ space)) % 'omit-nulls)
                                      ,extra-args-var)))
                 (keywords magit-todos-keywords-list)
                 (search-regexp-elisp (rx-to-string
@@ -1327,7 +1334,7 @@ When SYNC is non-nil, match items are returned."
                                                  (optional (group-n 6 (regexp ,magit-todos-keyword-suffix)))
                                                  (optional (1+ blank))
                                                  (optional (group-n 5 (1+ not-newline)))))))))
-                (command (-flatten (-non-nil ,command))))
+                (command (flatten-list (seq-filter #'identity ,command))))
            ;; Convert any numbers in command to strings (e.g. depth).
            (cl-loop for elt in-ref command
                     when (numberp elt)
@@ -1389,10 +1396,10 @@ When SYNC is non-nil, match items are returned."
                  (when magit-todos-ignore-case
                    "--ignore-case")
                  (when magit-todos-exclude-globs
-                   (--map (list "--glob" (concat "!" it))
+                   (mapcar (##list "--glob" (concat "!" %))
                           magit-todos-exclude-globs))
                  (unless magit-todos-submodule-list
-                   (--map (list "--glob" (concat "!" it))
+                   (mapcar (##list "--glob" (concat "!" %))
                           (magit-list-module-paths)))
                  extra-args search-regexp-pcre directory))
 
@@ -1416,10 +1423,10 @@ When SYNC is non-nil, match items are returned."
                  "-e" search-regexp-pcre
                  extra-args "--" directory
                  (when magit-todos-exclude-globs
-                   (--map (concat ":!" it)
+                   (mapcar (##concat ":!" %)
                           magit-todos-exclude-globs))
                  (unless magit-todos-submodule-list
-                   (--map (list "--glob" (concat "!" it))
+                   (mapcar (##list "--glob" (concat "!" %))
                           (magit-list-module-paths)))))
 
 (magit-todos-defscanner "git diff"
@@ -1428,7 +1435,7 @@ When SYNC is non-nil, match items are returned."
   :command (progn
              ;; Silence byte-compiler warnings about these vars we don't use in this scanner.
              (ignore search-regexp-elisp search-regexp-pcre extra-args directory depth)
-             (let ((merge-base-ref (-> "git merge-base HEAD "
+             (let ((merge-base-ref (thread-first "git merge-base HEAD "
                                        (concat (or magit-todos-branch-list-merge-base-ref (magit-main-branch)))
                                        shell-command-to-string
                                        string-trim)))
@@ -1445,47 +1452,47 @@ When SYNC is non-nil, match items are returned."
   :command (let* ((grep-find-template (progn
                                         (unless grep-find-template
                                           (grep-compute-defaults))
-                                        (->> grep-find-template
-                                             (s-replace " grep " " grep -b -E ")
-                                             (s-replace " -nH " " -H "))))
+                                        (thread-last grep-find-template
+                                             (string-replace " grep " " grep -b -E ")
+                                             (string-replace " -nH " " -H "))))
                   (_ (when depth
                        (setq grep-find-template
-                             (s-replace " <D> " (concat " <D> -maxdepth " (1+ depth) " ")
+                             (string-replace " <D> " (concat " <D> -maxdepth " (1+ depth) " ")
                                         grep-find-template)))))
              ;; Modified from `rgrep-default-command'
              (list "find" directory
                    (list (when grep-find-ignored-directories
                            (list "-type" "d"
                                  "(" "-path"
-                                 (-interpose (list "-o" "-path")
-                                             (-non-nil (--map (cond ((stringp it)
-                                                                     (concat "*/" it))
-                                                                    ((consp it)
-                                                                     (and (funcall (car it) it)
-                                                                          (concat "*/" (cdr it)))))
-                                                              grep-find-ignored-directories)))
+                                 (string-join (seq-filter (##cond ((stringp %)
+                                                                   (concat "*/" %))
+                                                                  ((consp %)
+                                                                   (and (funcall (car %) %)
+                                                                        (concat "*/" (cdr %)))))
+                                                          grep-find-ignored-directories)
+                                              (list "-o" "-path"))
                                  ")" "-prune"))
                          (when grep-find-ignored-files
                            (list "-o" "-type" "f"
                                  "(" "-name"
-                                 (-interpose (list "-o" "-name")
-                                             (--map (cond ((stringp it) it)
-                                                          ((consp it) (and (funcall (car it) it)
-                                                                           (cdr it))))
-                                                    grep-find-ignored-files))
+                                 (string-join (mapcar (##cond ((stringp %) %)
+                                                              ((consp %) (and (funcall (car %) %)
+                                                                              (cdr %))))
+                                                      grep-find-ignored-files)
+                                              (list "-o" "-name"))
                                  ")" "-prune"))
                          (when magit-todos-exclude-globs
                            (list "-o" "("
-                                 (-interpose (list "-o")
-                                             (--map (list "-iname"
+                                 (string-join (mapcar (##list "-iname"
                                                           ;; Arguments to "-iname" must not end in "/".
-                                                          (replace-regexp-in-string (rx "/" eos) "" it))
-                                                    magit-todos-exclude-globs))
+                                                          (replace-regexp-in-string (rx "/" eos) "" %))
+                                                      magit-todos-exclude-globs)
+                                              (list "-o"))
                                  ")" "-prune"))
                          (unless magit-todos-submodule-list
                            (when (magit-list-module-paths)
                              (list "-o" "("
-                                   (--map (list "-ipath" it)
+                                   (mapcar (##list "-ipath" %)
                                           (magit-list-module-paths))
                                    ")" "-prune"))))
                    (list "-o" "-type" "f")
@@ -1562,7 +1569,7 @@ the cache is not updated from this command."
   "Return ITEM as a (DISPLAY . ITEM) pair.
 Used for e.g. Helm and Ivy."
   (cons (concat (magit-todos-item-filename item) " "
-                (funcall (if (s-suffix? ".org" (magit-todos-item-filename item))
+                (funcall (if (string-suffix-p ".org" (magit-todos-item-filename item))
                              #'magit-todos--format-org
                            #'magit-todos--format-plain)
                          item))
