@@ -1101,7 +1101,15 @@ if the process's buffer has already been deleted."
       (let ((async-current-process proc))
         ;; TRAMP processes seem to have the exit status 9 instead of
         ;; 0.  I can't find documentation or code about it.
-        (if (memq (process-exit-status proc) (process-get proc :allow-exit-codes))
+        ;; rg exits 2 when it emits "No files were searched" (e.g. an
+        ;; empty repo, or one where gitignore/glob filters exclude every
+        ;; file).  Treat that specific warning as a benign empty result;
+        ;; real rg failures produce different output and still raise below.
+        (if (or (memq (process-exit-status proc) (process-get proc :allow-exit-codes))
+                (and (= (process-exit-status proc) 2)
+                     (save-excursion
+                       (goto-char (point-min))
+                       (search-forward "rg: No files were searched" nil t))))
             (if async-callback-for-process
                 (if async-callback
                     (prog1
