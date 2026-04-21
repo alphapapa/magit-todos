@@ -163,7 +163,8 @@ Note that if TRAMP can't find the scanner configured in option ~magit-todos-scan
 
 ** 1.9-pre
 
-Nothing new yet.
+*Fixes*
++ Scanner: Handle ripgrep's "No files were searched" warning (e.g. in empty repos or when ignore rules exclude every file) as an empty result instead of a fatal error.  ([[https://github.com/alphapapa/magit-todos/issues/176][#176]])
 
 ** 1.8.1
 
