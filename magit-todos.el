@@ -1311,7 +1311,7 @@ When SYNC is non-nil, match items are returned."
                                     (rx-to-string
                                      `(seq bol
                                            ;; Filename
-                                           (group-n 8 (1+ (not (any ":")))) ":"
+                                           (group-n 8 (*? any)) ":"
                                            ;; Line
                                            (group-n 2 (1+ digit)) ":"
                                            (or
