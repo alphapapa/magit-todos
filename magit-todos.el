@@ -626,7 +626,7 @@ results.  PROCESS is the \"git diff\" process object.
 `magit-todos-section-heading' is bound to HEADING when inserting
 items.  EXCLUDE-GLOBS is a list of glob patterns matching
 filenames to be excluded."
-  ;; NOTE: Doesn't handle newlines in filenames or diff.mnemonicPrefix.
+  ;; NOTE: Doesn't handle newlines in filenames.
   (cl-macrolet ((next-diff () `(re-search-forward (rx bol "diff --git ") nil t))
                 (next-filename () `(when (re-search-forward (rx bol "+++ b/" (group (1+ nonl))) nil t)
                                      (match-string 1)))
@@ -1433,7 +1433,7 @@ When SYNC is non-nil, match items are returned."
                                        shell-command-to-string
                                        string-trim)))
                (unless (string-empty-p merge-base-ref)
-                 (list "git" "--no-pager" "diff" "--no-ext-diff" "--no-color" "-U0" merge-base-ref))))
+                 (list "git" "--no-pager" "diff" "--no-ext-diff" "--no-color" "--src-prefix=a/" "--dst-prefix=b/" "-U0" merge-base-ref))))
   :callback 'magit-todos--git-diff-callback)
 
 (magit-todos-defscanner "find|grep"
